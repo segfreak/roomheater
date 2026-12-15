@@ -1,9 +1,10 @@
 use clap::{Parser, ValueEnum};
+use rand::{Rng, rng};
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,8 @@ enum Mode {
     Integer,
     Float,
     Mixed,
+    #[cfg(feature = "sha3")]
+    Sha3,
 }
 
 #[derive(Debug, Parser)]
@@ -51,7 +54,9 @@ fn main() {
     }
 
     let threads = args.threads.unwrap_or_else(|| {
-        thread::available_parallelism().map(usize::from).unwrap_or(1)
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
     });
     if threads == 0 || threads > 4096 {
         eprintln!("error: --threads must be between 1 and 4096");
@@ -60,8 +65,12 @@ fn main() {
 
     let initial_temp = read_max_temperature();
     if initial_temp.is_none() && !args.unsafe_no_temp {
-        eprintln!("error: no readable temperature sensor found under /sys/class/hwmon or /sys/class/thermal");
-        eprintln!("       refusing to start without thermal monitoring; use --unsafe-no-temp to override");
+        eprintln!(
+            "error: no readable temperature sensor found under /sys/class/hwmon or /sys/class/thermal"
+        );
+        eprintln!(
+            "       refusing to start without thermal monitoring; use --unsafe-no-temp to override"
+        );
         std::process::exit(1);
     }
     if let Some(temp) = initial_temp {
@@ -71,7 +80,9 @@ fn main() {
             std::process::exit(1);
         }
     } else {
-        eprintln!("WARNING: thermal monitoring unavailable; this run has no temperature-based protection");
+        eprintln!(
+            "WARNING: thermal monitoring unavailable; this run has no temperature-based protection"
+        );
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -91,15 +102,23 @@ fn main() {
         while !monitor_stop.load(Ordering::Relaxed) {
             match read_max_temperature() {
                 Some(temp) => {
-                    println!("[{:.0}s] temperature: {:.1} °C", started.elapsed().as_secs_f64(), temp);
+                    println!(
+                        "[{:.0}s] temperature: {:.1} °C",
+                        started.elapsed().as_secs_f64(),
+                        temp
+                    );
                     if temp >= max_temp {
-                        eprintln!("temperature limit reached ({temp:.1} °C >= {max_temp:.1} °C); stopping workers");
+                        eprintln!(
+                            "temperature limit reached ({temp:.1} °C >= {max_temp:.1} °C); stopping workers"
+                        );
                         monitor_stop.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
                 None => {
-                    eprintln!("warning: temperature sensor became unavailable; stopping for safety");
+                    eprintln!(
+                        "warning: temperature sensor became unavailable; stopping for safety"
+                    );
                     monitor_stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -108,7 +127,10 @@ fn main() {
         }
     });
 
-    println!("Starting {threads} worker(s), mode: {:?}, limit: {:.1} °C", args.mode, args.max_temp);
+    println!(
+        "Starting {threads} worker(s), mode: {:?}, limit: {:.1} °C",
+        args.mode, args.max_temp
+    );
     if args.duration == 0 {
         println!("Duration: unlimited (Ctrl+C to stop)");
     } else {
@@ -135,26 +157,72 @@ fn main() {
     }
     stop.store(true, Ordering::Relaxed);
     let _ = monitor.join();
-    println!("Stopped after {:.1} seconds.", started.elapsed().as_secs_f64());
+    println!(
+        "Stopped after {:.1} seconds.",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+fn generate_random_bytes(len: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; len];
+    rng().fill_bytes(&mut buffer);
+    buffer
 }
 
 fn run_worker(stop: Arc<AtomicBool>, mode: Mode) {
     let mut integer_state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut float_state = 1.000_001_f64;
+
+    #[cfg(feature = "sha3")]
+    let mut sha3_state = generate_random_bytes(4096);
+
+    const BATCH_SIZE: usize = 64;
+
     while !stop.load(Ordering::Relaxed) {
-        // Bounded batches keep Ctrl+C and thermal shutdown responsive.
-        for _ in 0..100_000 {
+        for _ in 0..BATCH_SIZE {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+
             match mode {
                 Mode::Integer => integer_work(&mut integer_state),
                 Mode::Float => float_work(&mut float_state),
+
+                #[cfg(feature = "sha3")]
+                Mode::Sha3 => sha3_work(&mut sha3_state),
+
                 Mode::Mixed => {
                     integer_work(&mut integer_state);
                     float_work(&mut float_state);
+
+                    #[cfg(feature = "sha3")]
+                    sha3_work(&mut sha3_state);
                 }
             }
         }
-        black_box((integer_state, float_state));
+
+        black_box((
+            &integer_state,
+            &float_state,
+            #[cfg(feature = "sha3")]
+            &sha3_state,
+        ));
     }
+}
+
+#[inline]
+#[cfg(feature = "sha3")]
+fn sha3_work(state: &mut [u8]) {
+    use sha3::{Digest, Sha3_512};
+
+    let mut hasher = Sha3_512::new();
+
+    hasher.update(&state);
+
+    let digest = hasher.finalize();
+
+    state[..64].copy_from_slice(&digest);
+    black_box(state);
 }
 
 #[inline(always)]
@@ -163,7 +231,9 @@ fn integer_work(state: &mut u64) {
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
-    x = x.wrapping_mul(0xd6e8_feb8_6659_fd93).wrapping_add(0xa076_1d64_78bd_642f);
+    x = x
+        .wrapping_mul(0xd6e8_feb8_6659_fd93)
+        .wrapping_add(0xa076_1d64_78bd_642f);
     *state = x;
     black_box(x);
 }
@@ -190,10 +260,14 @@ fn read_max_temperature() -> Option<f64> {
 }
 
 fn read_hwmon(root: &Path, readings: &mut Vec<f64>) {
-    let Ok(entries) = fs::read_dir(root) else { return };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
     for entry in entries.flatten() {
         let dir = entry.path();
-        let Ok(files) = fs::read_dir(&dir) else { continue };
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
         for file in files.flatten() {
             let name = file.file_name();
             let name = name.to_string_lossy();
@@ -207,10 +281,16 @@ fn read_hwmon(root: &Path, readings: &mut Vec<f64>) {
 }
 
 fn read_thermal_zones(root: &Path, readings: &mut Vec<f64>) {
-    let Ok(entries) = fs::read_dir(root) else { return };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        if entry.file_name().to_string_lossy().starts_with("thermal_zone") {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("thermal_zone")
+        {
             if let Some(temp) = read_millidegrees(&path.join("temp")) {
                 readings.push(temp);
             }
