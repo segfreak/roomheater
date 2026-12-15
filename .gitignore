@@ -1,0 +1,5 @@
+/target
+/sandbox
+*.o
+*.bin
+*.so
